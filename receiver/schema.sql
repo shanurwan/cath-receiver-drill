@@ -35,3 +35,16 @@ CREATE TABLE IF NOT EXISTS tombstones (
     reason         text NOT NULL,
     req_id         text
 );
+
+-- What the worker did with every accepted request, written in the same transaction as the change itself.
+-- The daily report compares it with the API's access log. Ids and outcomes only, no court data.
+CREATE TABLE IF NOT EXISTS ledger (
+    req_id          text PRIMARY KEY,   -- the API's request id, also in its access log
+    intake_ns       bigint NOT NULL,
+    method          text NOT NULL,
+    publication_id  uuid,
+    outcome         text NOT NULL,      -- applied | superseded | after_withdrawal | withdrawn | rejected
+    removal_checked boolean,            -- withdrawals: every stored copy was looked for again and is gone
+    copies_removed  integer,
+    processed_at    timestamptz NOT NULL DEFAULT now()
+);

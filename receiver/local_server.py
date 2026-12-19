@@ -5,6 +5,9 @@ Routes:  POST /oauth2/token            client-credentials token (checked on ever
          /storefirst/publications[/<id>] -> intake.handler ; a background thread feeds worker.handler from SQS
          POST /admin                   -> worker.admin (dump, truncate, lock, ...)
          POST /fault {"bad_release": true|false}   make processing code raise, as a broken deploy would
+                     {"intake_down": true|false}   make the store-first intake answer 503, as a failed intake would
+         POST /report                  the daily completeness report over the access log written below
+Every store-first request is logged like API Gateway's access log (request id, time, method, path, status).
 """
 import base64
 import json
@@ -19,14 +22,41 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import boto3
 
 import common
+import report
 import inapp
 import intake
 import worker
 
 TOKENS = {}
 TOKEN_TTL = int(os.environ.get("TOKEN_TTL", "3600"))
-FAULT = {"bad_release": False}
+FAULT = {"bad_release": False, "intake_down": False}
+DOOR_LOG = os.environ.get("ACCESS_LOG", "/tmp/door.jsonl")
+DOOR_LOCK = threading.Lock()
 sqs = boto3.client("sqs")
+
+
+def door(request_id, method, path, status):
+    with DOOR_LOCK, open(DOOR_LOG, "a") as f:
+        f.write(json.dumps({"request_id": request_id, "t": time.time(), "method": method, "path": path, "status": status}) + "\n")
+
+
+def read_door():
+    try:
+        return [json.loads(l) for l in open(DOOR_LOG) if l.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def queue_depths():
+    out = {}
+    for k, url in (("waiting", os.environ["QUEUE_URL"]), ("dead_letter", os.environ.get("DLQ_URL"))):
+        if not url:
+            out[k] = 0
+            continue
+        a = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages",
+                                                                    "ApproximateNumberOfMessagesNotVisible"])["Attributes"]
+        out[k] = int(a["ApproximateNumberOfMessages"]) + int(a["ApproximateNumberOfMessagesNotVisible"])
+    return out
 
 
 def event_for(h, body, pub):
@@ -80,7 +110,13 @@ class H(BaseHTTPRequestHandler):
             TOKENS[tok] = time.time() + TOKEN_TTL
             return self.reply(200, {"access_token": tok, "token_type": "Bearer", "expires_in": TOKEN_TTL})
         if path == "/admin":
-            return self.reply(200, worker.admin(json.loads(body)))
+            ev = json.loads(body)
+            if ev.get("action") == "truncate":
+                open(DOOR_LOG, "w").close()
+            return self.reply(200, worker.admin(ev))
+        if path == "/report":
+            rep = report.run("local run", read_door(), worker.admin, queue_depths(), 0, time.time() + 1)
+            return self.reply(200, {"report": rep, "text": report.text(rep)})
         if path == "/fault":
             FAULT.update(json.loads(body))
             return self.reply(200, FAULT)
@@ -96,7 +132,11 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(500, {"error": "bad release"})
             out = inapp.handler(ev)
         else:
-            out = intake.handler(ev)
+            if FAULT["intake_down"] and self.command != "GET":
+                out = {"statusCode": 503, "body": "{}"}
+            else:
+                out = intake.handler(ev)
+            door(ev["requestContext"]["requestId"], self.command, self.path.split("?")[0], out["statusCode"])
         self.reply(out["statusCode"], out.get("body", "{}"))
 
     def handle_one(self):

@@ -47,6 +47,8 @@ jobs:
       - name: 45 s table lock, both receivers
         run: |
           for r in inapp storefirst; do DRILL_SECONDS=150 FAULT_AT=30 FAULT_SECONDS=45 bash drill/local.sh run $r migration-lock; done
+      - name: 45 s intake outage, store-first, with the daily report
+        run: DRILL_SECONDS=150 FAULT_AT=30 FAULT_SECONDS=45 bash drill/local.sh run storefirst intake-down
       - name: check
         run: |
           python3 - <<'PY'
@@ -61,6 +63,13 @@ jobs:
           x = r("inapp-migration-lock")
           print("in-app under a 45 s lock:", x)
           assert x["missing"] + x["stale"] + x["not_deleted"] > 0, "expected the in-app receiver to lose updates"
+          # The daily report: COMPLETE when nothing was lost, and every loss accounted for when something was.
+          for p in ("storefirst-none", "storefirst-migration-lock"):
+              c = json.load(open(f"results-raw/local/{p}/report-check.json"))
+              assert c["report_result"] == "COMPLETE" and c["false_alarms"] == 0, (p, c)
+          c = json.load(open("results-raw/local/storefirst-intake-down/report-check.json"))
+          print("report under a 45 s intake outage:", c)
+          assert c["wrong_in_receiver"] > 0 and c["missed_by_report"] == 0 and c["false_alarms"] == 0, c
           PY
       - name: results
         if: always()

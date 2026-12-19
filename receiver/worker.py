@@ -31,22 +31,30 @@ def handler(event, context=None):
     return {"batchItemFailures": failures}
 
 
+LEDGER = """INSERT INTO ledger (req_id, intake_ns, method, publication_id, outcome, removal_checked, copies_removed)
+VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (req_id) DO NOTHING"""
+
+
 def process(msg):
     key = msg["key"]
     try:
         record = json.loads(s3.get_object(Bucket=BUCKET, Key=key)["Body"].read())
     except s3.exceptions.NoSuchKey:
-        return  # already removed by a deletion of this publication
+        # Removed by a withdrawal of its publication; the delivery that got there first wrote the ledger row.
+        return
     conn = common.db()
     cur = conn.cursor()
+    req, ns, method = record["req_id"], record["intake_ns"], record["method"]
     try:
-        if record["method"] == "DELETE":
-            delete_publication(cur, common.check_id(record["publication_id"]), "deleted by source", record["req_id"])
+        if method == "DELETE":
+            pub = common.check_id(record["publication_id"])
+            removed, checked = delete_publication(cur, pub, "deleted by source", req)
+            cur.execute(LEDGER, (req, ns, method, pub, "withdrawn", checked, removed))
             conn.commit()
             return
         try:
             meta, payload, file = common.parse_multipart(record["content_type"], base64.b64decode(record["body_b64"]))
-            if record["method"] == "PUT":
+            if method == "PUT":
                 meta["publicationId"] = common.check_id(record["publication_id"])
         except Exception as e:
             # Unreadable request: keep the object for a person to look at, do not retry forever.
@@ -54,24 +62,32 @@ def process(msg):
             s3.copy_object(Bucket=BUCKET, Key="rejected/" + key.split("/")[-1], CopySource={"Bucket": BUCKET, "Key": key},
                            ServerSideEncryption="aws:kms")
             s3.delete_object(Bucket=BUCKET, Key=key)
+            cur.execute(LEDGER, (req, ns, method, None, "rejected", None, None))
+            conn.commit()
             return
         pub = str(meta["publicationId"])
         cur.execute("SELECT 1 FROM tombstones WHERE publication_id = %s", (pub,))
         if cur.fetchone():
-            conn.rollback()
-            delete_object_versions([key])  # a late retry of something already deleted
+            # A late retry of something already withdrawn: drop it, and check it is gone.
+            removed = delete_object_versions([key])
+            cur.execute(LEDGER, (req, ns, method, pub, "after_withdrawal", not versions_left([key]), removed))
+            conn.commit()
             return
         cur.execute("INSERT INTO raw_objects (s3_key, publication_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (key, pub))
         cur.execute("SELECT intake_ns FROM publications WHERE publication_id = %s FOR UPDATE", (pub,))
         row = cur.fetchone()
-        if row is None or row[0] < record["intake_ns"]:
+        if row is None or row[0] < ns:
             file_key = None
             if file:
-                file_key = f"files/{pub}/{record['intake_ns']}-{file[0]}"
+                file_key = f"files/{pub}/{ns}-{file[0]}"
                 s3.put_object(Bucket=BUCKET, Key=file_key, Body=file[1], ServerSideEncryption="aws:kms")
                 cur.execute("INSERT INTO raw_objects (s3_key, publication_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
                             (file_key, pub))
-            cur.execute(common.UPSERT, common.upsert_params(meta, payload, file_key, record["intake_ns"], record["req_id"]))
+            cur.execute(common.UPSERT, common.upsert_params(meta, payload, file_key, ns, req))
+            outcome = "applied"
+        else:
+            outcome = "superseded"  # a newer version is already held
+        cur.execute(LEDGER, (req, ns, method, pub, outcome, None, None))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -79,26 +95,43 @@ def process(msg):
 
 
 def delete_publication(cur, pub, reason, req_id=None):
-    """Tombstone first, then every copy. Safe to run twice."""
+    """Tombstone first, then every copy, then look for each copy again. Safe to run twice.
+    Returns (object versions removed, True if none of them can be found any more)."""
     cur.execute("INSERT INTO tombstones (publication_id, reason, req_id) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                 (pub, reason, req_id))
     s3.put_object(Bucket=BUCKET, Key=f"tombstones/{pub}.json", Body=json.dumps({"reason": reason}).encode(),
                   ServerSideEncryption="aws:kms")
     cur.execute("SELECT s3_key FROM raw_objects WHERE publication_id = %s", (pub,))
-    delete_object_versions([r[0] for r in cur.fetchall()])
+    keys = [r[0] for r in cur.fetchall()]
+    removed = delete_object_versions(keys)
     cur.execute("DELETE FROM raw_objects WHERE publication_id = %s", (pub,))
     cur.execute("DELETE FROM publications WHERE publication_id = %s", (pub,))
+    cur.execute("SELECT count(*) FROM publications WHERE publication_id = %s", (pub,))
+    row_gone = cur.fetchone()[0] == 0
+    return removed, row_gone and not versions_left(keys)
+
+
+def _versions(key):
+    out = []
+    for page in s3.get_paginator("list_object_versions").paginate(Bucket=BUCKET, Prefix=key):
+        out += [{"Key": v["Key"], "VersionId": v["VersionId"]}
+                for v in page.get("Versions", []) + page.get("DeleteMarkers", []) if v["Key"] == key]
+    return out
 
 
 def delete_object_versions(keys):
-    """The bucket is versioned, so a plain delete would leave the old version behind."""
+    """The bucket is versioned, so a plain delete would leave the old version behind. Returns versions removed."""
+    removed = 0
     for key in keys:
-        pages = s3.get_paginator("list_object_versions").paginate(Bucket=BUCKET, Prefix=key)
-        for page in pages:
-            objs = [{"Key": v["Key"], "VersionId": v["VersionId"]}
-                    for v in page.get("Versions", []) + page.get("DeleteMarkers", []) if v["Key"] == key]
-            if objs:
-                s3.delete_objects(Bucket=BUCKET, Delete={"Objects": objs})
+        objs = _versions(key)
+        if objs:
+            s3.delete_objects(Bucket=BUCKET, Delete={"Objects": objs})
+            removed += len(objs)
+    return removed
+
+
+def versions_left(keys):
+    return sum(len(_versions(k)) for k in keys)
 
 
 def replay(event=None, context=None):
@@ -138,7 +171,7 @@ def bootstrap(event):
                                 ssl_context=ssl.create_default_context(cafile=os.environ.get("DB_CA_FILE")))
     cur = conn.cursor()
     cur.execute(open(os.path.join(os.path.dirname(__file__), "schema.sql")).read())
-    for role, grants in (("feed_worker", "SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON publications, raw_objects, tombstones"),
+    for role, grants in (("feed_worker", "SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON publications, raw_objects, tombstones, ledger"),
                          ("feed_inapp", "SELECT, INSERT, UPDATE, DELETE ON publications")):
         cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
         if not cur.fetchone():
@@ -159,7 +192,7 @@ def admin(event):
         return lock(float(event["seconds"]))
     conn = common.db()
     try:
-        return _admin(action, conn)
+        return _admin(action, conn, event)
     finally:
         try:
             conn.rollback()
@@ -182,7 +215,7 @@ def lock(seconds):
     return {"locked_seconds": seconds}
 
 
-def _admin(action, conn):
+def _admin(action, conn, event):
     cur = conn.cursor()
     if action == "migrate":  # local rig only (superuser); on AWS the schema comes from bootstrap
         cur.execute(open(os.path.join(os.path.dirname(__file__), "schema.sql")).read())
@@ -194,7 +227,7 @@ def _admin(action, conn):
         cur.execute("SELECT count(*) FROM tombstones")
         return {"publications": {r[0]: r[1] for r in rows}, "tombstones": cur.fetchone()[0]}
     if action == "truncate":  # drill reset: empty the tables and every object version in the bucket
-        cur.execute("TRUNCATE publications, raw_objects, tombstones")
+        cur.execute("TRUNCATE publications, raw_objects, tombstones, ledger")
         conn.commit()
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=BUCKET):
             objs = [{"Key": v["Key"], "VersionId": v["VersionId"]} for v in page.get("Versions", []) + page.get("DeleteMarkers", [])]
@@ -222,6 +255,22 @@ def _admin(action, conn):
                 delete_publication(cur, pub, "replayed after restore")
         conn.commit()
         return {"removed_after_restore": removed}
+    if action == "ledger":  # for the daily report: what happened to each accepted request
+        ids = list(event.get("req_ids", []))
+        rows = {}
+        for i in range(0, len(ids), 5000):
+            cur.execute("SELECT req_id, outcome, publication_id::text, removal_checked, copies_removed "
+                        "FROM ledger WHERE req_id = ANY(%s)", (ids[i:i + 5000],))
+            for r in cur.fetchall():
+                rows[r[0]] = {"outcome": r[1], "publication_id": r[2], "removal_checked": r[3], "copies_removed": r[4]}
+        cur.execute("SELECT count(*) FROM publications")
+        held = cur.fetchone()[0]
+        in_window = None
+        if event.get("from_ns") is not None:  # requests processed for this period, whatever the access log says
+            cur.execute("SELECT count(*) FROM ledger WHERE intake_ns >= %s AND intake_ns < %s",
+                        (int(event["from_ns"]), int(event["to_ns"])))
+            in_window = cur.fetchone()[0]
+        return {"rows": rows, "held": held, "ledger_in_period": in_window}
     if action == "replay":  # local rig; on AWS the replay function runs this outside the private network
         return replay()
     if action == "audit":

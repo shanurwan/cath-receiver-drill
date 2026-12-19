@@ -1,0 +1,20 @@
+Court list feed: daily completeness report for 2026-12-19 20:31:15 UTC to 2026-12-19 20:34:45 UTC
+
+RESULT: COMPLETE
+
+From the source
+  Requests that reached us                      297
+  Accepted and stored                           297
+  Turned away by us                               0
+
+What happened to the accepted requests
+  New or updated lists applied                  289
+  Older versions ignored (newer one held)         0
+  Withdrawals carried out                         8   every copy removed, checked again: 8
+  Arrived after a withdrawal, discarded           0
+  Unreadable, kept aside for a person             0
+  Not processed yet                               0   (queue: 0 waiting, 0 failed)
+
+Checks
+  Content left for any withdrawn list             0   (scanned 299 stored object versions)
+  Lists held now                                229

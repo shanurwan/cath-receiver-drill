@@ -20,6 +20,10 @@ So if the receiver cannot take a request for more than about 14 seconds (a datab
 holding a lock, a bad release), the court lists sent in that window never arrive, updates are lost,
 and withdrawn lists stay published. Nobody is told.
 
+This repository measures that loss, shows a design that avoids it for every fault on the receiver's side
+except the intake itself, and adds a [daily completeness report](#daily-completeness-report) that names
+what was lost when even that fails.
+
 ## Results
 
 Synthetic court lists, about 2 events a second (new, replaced, withdrawn), one 60-second fault per run.
@@ -74,6 +78,82 @@ holds content for a withdrawn publication. Every run: 0.
 
 The counts for every run, the sender's timings and each audit are in [results/](results/).
 
+## Daily completeness report
+
+Store-first protects everything after the intake. It cannot protect the intake itself: if that fails
+(a bad release of it, the account's Lambda limit used up, S3 or SQS unavailable), the sender gives up
+after 14 seconds and nothing upstream tells anyone. So every day the receiver checks itself, and says
+in plain words what was lost and what to ask the source to resend.
+
+It compares two records written independently:
+
+- **the door:** the API's access log, one line for every request that reached the API, with its status;
+- **the ledger:** one row for every accepted request, written by the worker in the same transaction as the
+  change. Every withdrawal is checked as it happens: after removing every copy, the worker looks for each
+  copy again and records whether any is left.
+
+Every accepted request must have a ledger row (or still be queued). Every refused request may be lost.
+Updates and withdrawals carry the publication id in the URL, so the report names them, unless a later
+request for the same publication got through. A new list carries its id only in the body, which was never
+stored, so for those the report gives the time window to ask the source to resend. On top of that it scans
+every stored object version for content of withdrawn publications.
+
+**Tested against the truth.** [drill/check_report.py](drill/check_report.py) scores each report against
+the schedule, what the receiver holds, and the sender's own record of what it gave up on:
+
+| Fault (60 s) | Publications wrong at the end | Named by id in the report | New lists inside the reported window | Missed by the report | False alarms |
+|---|---|---|---|---|---|
+| intake down, AWS (846 publications) | 57 (42 never arrived, 11 old version, 4 withdrawals missed) | 15 | 42 | 0 | 0 |
+| intake down, local (345 publications) | 56 (34 never arrived, 19 old version, 3 withdrawals missed) | 22 | 34 | 0 | 0 |
+| none, AWS (237) and local (345) | 0; report says COMPLETE | 0 | | 0 | 0 |
+| database restart, migration lock, bad release of the worker (local, 270 each) | 0; report says COMPLETE | 0 | | 0 | 0 |
+
+The report from the local intake-down run, as an operator would read it (ids shortened):
+
+```
+Court list feed: daily completeness report for local run
+
+RESULT: ACTION NEEDED (3 items below)
+
+From the source
+  Requests that reached us                      783
+  Accepted and stored                           379
+  Turned away by us                             404   {'503': 404}
+
+What happened to the accepted requests
+  New or updated lists applied                  368
+  Older versions ignored (newer one held)         0
+  Withdrawals carried out                        11   every copy removed, checked again: 11
+  Arrived after a withdrawal, discarded           0
+  Unreadable, kept aside for a person             0
+  Not processed yet                               0   (queue: 0 waiting, 0 failed)
+
+Checks
+  Content left for any withdrawn list             0   (scanned 383 stored object versions)
+  Lists held now                                300
+
+Action needed
+  - 3 withdrawals were turned away and never sent again. Until the source resends them or someone
+    removes them by hand, these lists stay published here: 237475e1…, 732902f4…, eacc110e…
+  - 19 updates were turned away and never sent again, so an older version may be shown. Ask the source
+    to resend: 0445d656…, 18ae013e…, 1d95389b…, …
+  - 263 attempts to send new lists were turned away between 2026-12-19 20:46:40 UTC and 2026-12-19
+    20:47:38 UTC. Some were retries that later got through; the rest are lost. Ask the source to resend
+    what it published in that window.
+```
+
+On AWS the report is its own function, run daily for the day before. It reads the API Gateway access log
+with CloudWatch Logs Insights and asks the ops function for the ledger, writes the report next to the data
+in S3, and publishes the number of action items as a metric with an alarm on it.
+
+On AWS the intake was taken away by setting its concurrency to zero for 60 seconds (20:16:27–20:17:30 UTC);
+the window the report gave for lost new lists was 20:16:28–20:17:30. The report also checks the other
+direction: if the ledger holds processed requests the access log does not show yet, it says the report is
+incomplete. That matters: two minutes after a run, 10 of 297 access log lines had not yet reached
+CloudWatch. The daily run starts 75 minutes after midnight.
+
+What it cannot see: a request that never reached the API at all (DNS, the network, the source itself down).
+
 ## Design
 
 ```
@@ -87,6 +167,7 @@ API Gateway (JWT, scope feed/write)
                          answers 202                               at most 5 at once, dead-letter after 100 tries
 
 replay Lambda (outside the private network: S3 list + SQS send only) re-queues stored requests
+report Lambda (daily): API access log + ledger (through the ops function) ─▶ report in S3, metric, alarm
 ```
 
 Rules that make it safe to retry, reorder and replay:
@@ -96,7 +177,8 @@ Rules that make it safe to retry, reorder and replay:
 - **Newest wins.** A write applies only if it was accepted later than the version already held.
 - **Withdrawn stays withdrawn.** A deletion writes a tombstone (the id only) to the database and to S3,
   then removes the row, its search copy, and *every version* of every raw object for that publication
-  (the bucket is versioned, so a plain delete would leave the old version behind).
+  (the bucket is versioned, so a plain delete would leave the old version behind), then looks for each
+  copy again and records the result in the ledger.
 - **Restore, then reconcile, then replay.** After restoring a backup, `reconcile` removes anything
   withdrawn since the backup before the data is served; `replay` re-queues the stored requests.
 - **Expiry is the receiver's job.** CaTH does not notify when a publication expires. A daily `sweep`
@@ -133,7 +215,8 @@ subtracted ([drill/cost.py](drill/cost.py)):
 | KMS key | $1.00 |
 | SQS, Lambda, API Gateway | $1.62 |
 | Secrets Manager, CloudWatch alarms | $0.80 |
-| **total** | **$23.03** |
+| API access log (about 0.1 GB a month into CloudWatch Logs) and the daily report that queries it | under $0.10 |
+| **total** | **about $23.10** |
 
 At ten times the volume it is about $55. The database is most of the cost at any volume this feed reaches.
 
@@ -147,6 +230,7 @@ bash drill/local.sh up
 bash drill/local.sh run inapp db-restart
 bash drill/local.sh run storefirst db-restart
 DRILL_SECONDS=240 FAULT_AT=60 bash drill/local.sh run storefirst restore-backup
+DRILL_SECONDS=240 FAULT_AT=60 bash drill/local.sh run storefirst intake-down   # prints the report and its score
 bash drill/local.sh down
 ```
 
@@ -155,6 +239,8 @@ AWS (about $1 for an hour of drills; `down` removes everything):
 ```bash
 bash drill/aws.sh up && bash drill/aws.sh bootstrap
 bash drill/aws.sh run storefirst db-restart
+bash drill/aws.sh run storefirst intake-down
+bash drill/aws.sh report "$(date -d '1 hour ago' +%s)" "$(date +%s)"
 bash drill/aws.sh ops '{"action":"audit"}'
 bash drill/aws.sh ops '{"action":"reconcile"}' && bash drill/aws.sh replay   # after restoring a backup
 bash drill/aws.sh down

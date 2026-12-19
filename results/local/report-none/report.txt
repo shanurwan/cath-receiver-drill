@@ -1,0 +1,20 @@
+Court list feed: daily completeness report for local run
+
+RESULT: COMPLETE
+
+From the source
+  Requests that reached us                      465
+  Accepted and stored                           465
+  Turned away by us                               0
+
+What happened to the accepted requests
+  New or updated lists applied                  451
+  Older versions ignored (newer one held)         0
+  Withdrawals carried out                        14   every copy removed, checked again: 14
+  Arrived after a withdrawal, discarded           0
+  Unreadable, kept aside for a person             0
+  Not processed yet                               0   (queue: 0 waiting, 0 failed)
+
+Checks
+  Content left for any withdrawn list             0   (scanned 462 stored object versions)
+  Lists held now                                331

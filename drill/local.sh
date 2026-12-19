@@ -1,6 +1,6 @@
 #!/bin/bash
 # Local drill: HMCTS's sender against both receivers, with faults. Usage: drill/local.sh up|down|run <receiver> <fault>
-#   receiver: inapp | storefirst        fault: none | db-restart | migration-lock | bad-release
+#   receiver: inapp | storefirst        fault: none | db-restart | migration-lock | bad-release | intake-down | restore-backup
 set -euo pipefail
 cd "$(dirname "$0")/.."
 C="docker compose -f drill/local-compose.yml -p cathdrill"
@@ -30,6 +30,9 @@ run)
                    docker exec cathdrill-db-1 pg_dump -U postgres -Fc -t publications -t raw_objects -t tombstones feed > "$OUT/backup.dump" ;;
       bad-release) curl -fsS -X POST $B/fault -d '{"bad_release":true}' >/dev/null; sleep "$LEN"
                    curl -fsS -X POST $B/fault -d '{"bad_release":false}' >/dev/null ;;
+      intake-down) # the store-first intake itself fails: nothing is stored, so the sender's retries are all that is left
+                   curl -fsS -X POST $B/fault -d '{"intake_down":true}' >/dev/null; sleep "$LEN"
+                   curl -fsS -X POST $B/fault -d '{"intake_down":false}' >/dev/null ;;
     esac ) &
   DESTINATION_URL=$B/$R/publications TOKEN_URL=$B/oauth2/token CLIENT_ID=drill-client CLIENT_SECRET=drill-secret \
     SCOPE=feed/write THREADS=${THREADS:-512} SCHEDULE=$OUT/schedule RESULTS=$OUT/sender bash sender/run.sh | tail -2
@@ -60,5 +63,9 @@ run)
     admin '{"action":"dump"}' > "$OUT/dump-replayed.json"
     echo -n "after replay:    "; python3 drill/verify.py "$OUT/schedule" "$OUT/dump-replayed.json" | tee "$OUT/result-replayed.json"
   fi
-  if [ "$R" = storefirst ]; then echo -n "audit: "; admin '{"action":"audit"}' | tee "$OUT/audit.json"; echo; fi ;;
+  if [ "$R" = storefirst ]; then echo -n "audit: "; admin '{"action":"audit"}' | tee "$OUT/audit.json"; echo
+    curl -fsS -X POST $B/report > "$OUT/report.json"
+    python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['text'],end='')" "$OUT/report.json" | tee "$OUT/report.txt"
+    echo -n "report vs truth: "; python3 drill/check_report.py "$OUT/schedule" "$OUT/dump.json" "$OUT/sender" "$OUT/report.json" | tee "$OUT/report-check.json"
+  fi ;;
 esac

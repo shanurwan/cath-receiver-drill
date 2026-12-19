@@ -193,6 +193,66 @@ resource "aws_lambda_function" "replay" {
   depends_on = [aws_cloudwatch_log_group.fn]
 }
 
+# ---------- report: daily completeness report. Reads the API access log, asks the ops function for the ledger ----------
+resource "aws_iam_role" "report" {
+  name               = "${var.name}-report"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+}
+
+resource "aws_iam_role_policy" "report" {
+  role = aws_iam_role.report.id
+  policy = jsonencode({
+    Statement = [
+      { Effect = "Allow", Action = "logs:StartQuery", Resource = "${aws_cloudwatch_log_group.api.arn}:*" },
+      { Effect = "Allow", Action = "logs:DescribeLogGroups", Resource = "arn:aws:logs:${var.region}:${data.aws_caller_identity.this.account_id}:log-group:*" },
+      { Effect = "Allow", Action = "logs:GetQueryResults", Resource = "*" }, # takes a query id, no resource scoping
+      { Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.ops.arn },
+      { Effect = "Allow", Action = "sqs:GetQueueAttributes", Resource = [aws_sqs_queue.intake.arn, aws_sqs_queue.dlq.arn] },
+      { Effect = "Allow", Action = "s3:PutObject", Resource = "${aws_s3_bucket.raw.arn}/reports/*" },
+      { Effect = "Allow", Action = ["kms:GenerateDataKey", "kms:Encrypt"], Resource = aws_kms_key.data.arn },
+      { Effect = "Allow", Action = "cloudwatch:PutMetricData", Resource = "*", Condition = { StringEquals = { "cloudwatch:namespace" = "CourtListFeed" } } },
+      { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.fn["report"].arn}:*" },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "report" {
+  function_name    = "${var.name}-report"
+  role             = aws_iam_role.report.arn
+  runtime          = "python3.12"
+  architectures    = ["arm64"]
+  handler          = "report.handler"
+  filename         = data.archive_file.fn.output_path
+  source_code_hash = data.archive_file.fn.output_base64sha256
+  memory_size      = 512
+  timeout          = 900
+  environment {
+    variables = { API_LOG_GROUP = aws_cloudwatch_log_group.api.name, OPS_FUNCTION = aws_lambda_function.ops.function_name,
+    QUEUE_URL = aws_sqs_queue.intake.url, DLQ_URL = aws_sqs_queue.dlq.url, RAW_BUCKET = aws_s3_bucket.raw.id }
+  }
+  depends_on = [aws_cloudwatch_log_group.fn]
+}
+
+# After midnight UTC, for the day before (access logs can arrive a few minutes late).
+resource "aws_cloudwatch_event_rule" "report" {
+  name                = "${var.name}-daily-report"
+  schedule_expression = "cron(15 1 * * ? *)"
+}
+
+resource "aws_cloudwatch_event_target" "report" {
+  rule  = aws_cloudwatch_event_rule.report.name
+  arn   = aws_lambda_function.report.arn
+  input = jsonencode({})
+}
+
+resource "aws_lambda_permission" "report" {
+  statement_id  = "report"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.report.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.report.arn
+}
+
 # ---------- in-app: the comparison receiver, writes to the database inside the request ----------
 resource "aws_iam_role" "inapp" {
   name               = "${var.name}-inapp"
@@ -232,7 +292,7 @@ resource "aws_lambda_function" "inapp" {
 }
 
 resource "aws_cloudwatch_log_group" "fn" {
-  for_each          = toset(["intake", "worker", "ops", "inapp", "replay"])
+  for_each          = toset(["intake", "worker", "ops", "inapp", "replay", "report"])
   name              = "/aws/lambda/${var.name}-${each.key}"
   retention_in_days = 14
   kms_key_id        = null

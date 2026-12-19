@@ -18,7 +18,9 @@ locals {
     queue-age = { ns = "AWS/SQS", metric = "ApproximateAgeOfOldestMessage", dims = { QueueName = aws_sqs_queue.intake.name }, stat = "Maximum", threshold = 600 }
     # The source is being turned away: after three quick retries it gives up for good.
     intake-errors = { ns = "AWS/Lambda", metric = "Errors", dims = { FunctionName = aws_lambda_function.intake.function_name }, stat = "Sum", threshold = 0 }
-    api-5xx       = { ns = "AWS/ApiGateway", metric = "5xx", dims = { ApiId = aws_apigatewayv2_api.this.id, Stage = "$default" }, stat = "Sum", threshold = 0 }
+    # The daily report found something lost, unconfirmed or stuck.
+    report-action-items = { ns = "CourtListFeed", metric = "ReportActionItems", dims = {}, stat = "Maximum", threshold = 0 }
+    api-5xx             = { ns = "AWS/ApiGateway", metric = "5xx", dims = { ApiId = aws_apigatewayv2_api.this.id, Stage = "$default" }, stat = "Sum", threshold = 0 }
   }
 }
 
@@ -29,7 +31,7 @@ resource "aws_cloudwatch_metric_alarm" "this" {
   metric_name         = each.value.metric
   dimensions          = each.value.dims
   statistic           = each.value.stat
-  period              = 60
+  period              = each.key == "report-action-items" ? 86400 : 60
   evaluation_periods  = 1
   comparison_operator = "GreaterThanThreshold"
   threshold           = each.value.threshold
