@@ -1,0 +1,10 @@
+.work/
+__pycache__/
+*.pyc
+.terraform/
+*.tfstate*
+*.tfvars
+.env*
+results-raw/
+sync.sh
+.build/

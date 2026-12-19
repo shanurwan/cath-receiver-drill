@@ -1,0 +1,1 @@
+{"requests": 599, "sent": 119, "sent_seconds": {"median": 0.405, "p95": 4.62, "max": 52.625}, "gave_up": 480, "gave_up_seconds": {"median": 44.43, "p95": 55.388, "max": 59.494}, "other": 0}

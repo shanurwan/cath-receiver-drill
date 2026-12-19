@@ -1,0 +1,14 @@
+// Prints the runtime classpath of HMCTS's pip-publication-services so the harness can be compiled
+// against the unmodified classes. Nothing in their repository is changed.
+allprojects {
+    afterEvaluate { p ->
+        if (p.plugins.hasPlugin('java')) {
+            p.tasks.register('harnessClasspath') {
+                dependsOn 'classes'
+                doLast {
+                    new File(System.getenv('CP_OUT') ?: '/tmp/cp.txt').text = p.sourceSets.main.runtimeClasspath.asPath
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"   # weekly: catches changes in HMCTS's sender
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.16.4, terraform_wrapper: false }
+      - name: terraform fmt and validate
+        run: |
+          terraform -chdir=infra fmt -check -recursive
+          bash infra/build.sh
+          terraform -chdir=infra init -backend=false -input=false
+          terraform -chdir=infra validate
+      - name: policy unit tests
+        run: docker run --rm -v "$PWD/policy":/policy:ro openpolicyagent/conftest:v0.62.0 verify --policy /policy
+      - name: plan in London on the emulator, check the plan
+        run: bash policy/plan-on-emulator.sh
+      - name: a plan outside the UK must be refused
+        run: |
+          if REGION=eu-west-1 bash policy/plan-on-emulator.sh; then echo "non-UK plan was accepted"; exit 1; fi
+
+  drill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: sender/.work/gradle-home
+          key: gradle-${{ hashFiles('sender/build.sh') }}
+      - name: build HMCTS's sender at the pinned commit
+        run: bash sender/build.sh
+      - name: start the local rig
+        run: bash drill/local.sh up
+      - name: no fault, both receivers
+        run: |
+          for r in inapp storefirst; do DRILL_SECONDS=60 bash drill/local.sh run $r none; done
+      - name: 45 s table lock, both receivers
+        run: |
+          for r in inapp storefirst; do DRILL_SECONDS=150 FAULT_AT=30 FAULT_SECONDS=45 bash drill/local.sh run $r migration-lock; done
+      - name: check
+        run: |
+          python3 - <<'PY'
+          import json
+          def r(p): return json.load(open(f"results-raw/local/{p}/result.json"))
+          for p in ("inapp-none", "storefirst-none", "storefirst-migration-lock"):
+              x = r(p)
+              bad = x["missing"] + x["stale"] + x["not_deleted"] + x["unexpected"]
+              assert bad == 0, (p, x)
+          a = json.load(open("results-raw/local/storefirst-migration-lock/audit.json"))
+          assert a["content_left_for_deleted"] == 0, a
+          x = r("inapp-migration-lock")
+          print("in-app under a 45 s lock:", x)
+          assert x["missing"] + x["stale"] + x["not_deleted"] > 0, "expected the in-app receiver to lose updates"
+          PY
+      - name: results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: drill-results, path: results-raw/local }
+      - name: stop
+        if: always()
+        run: bash drill/local.sh down

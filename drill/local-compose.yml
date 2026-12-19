@@ -1,0 +1,30 @@
+# Local rig for tests and CI: Postgres, an AWS emulator for S3 and SQS, and the local server.
+services:
+  db:
+    image: postgres:17
+    environment: { POSTGRES_PASSWORD: drill, POSTGRES_DB: feed }
+    ports: ["127.0.0.1:55432:5432"]
+  aws:
+    image: motoserver/moto:5.2.5
+    ports: ["127.0.0.1:55000:5000"]
+  receiver:
+    build: { context: .., dockerfile: drill/Dockerfile.local }
+    network_mode: host
+    environment:
+      PORT: "58080"
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55432"
+      DB_USER: postgres
+      DB_PASSWORD: drill
+      DB_NAME: feed
+      DB_TIMEOUT: "3"
+      AWS_ENDPOINT_URL: http://127.0.0.1:55000
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_DEFAULT_REGION: eu-west-2
+      RAW_BUCKET: drill-raw
+      QUEUE_URL: http://127.0.0.1:55000/000000000000/drill-intake
+      CLIENT_ID: drill-client
+      CLIENT_SECRET: drill-secret
+      PYTHONUNBUFFERED: "1"
+    depends_on: [db, aws]
